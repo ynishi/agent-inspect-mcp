@@ -1,0 +1,22 @@
+[package]
+name = "agent-inspect-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "MCP server for inspecting Claude Code subagent execution logs"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ynishi/agent-inspect-mcp"
+authors = ["Yutaka Nishimura"]
+readme = "README.md"
+keywords = ["mcp", "claude-code", "agent", "inspect", "log-analysis"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+rmcp = { version = "0.15", features = ["server", "transport-io", "macros"] }
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+dirs = "6"
+chrono = { version = "0.4", features = ["serde"] }
