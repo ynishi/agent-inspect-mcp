@@ -142,7 +142,7 @@ impl InspectServer {
 
     #[tool(
         name = "list_agents",
-        description = "List all subagents in a session with context stats. session_id defaults to the current session.",
+        description = "List all agents in a session with context stats. The main thread (top-level session JSONL) is included as a pseudo-agent with agent_id = session_uuid and agent_type = \"main-thread\". session_id defaults to the current session.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -213,7 +213,7 @@ impl InspectServer {
 
     #[tool(
         name = "inspect_agent",
-        description = "Inspect subagent logs. If agent_id is omitted, returns stats for ALL agents in the current session. Set detail=true for timeline and duplicate detection.",
+        description = "Inspect agent logs. If agent_id is omitted, returns stats for ALL agents in the current session. Pass session_uuid as agent_id to inspect the main thread. Set detail=true for timeline and duplicate detection.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -243,7 +243,13 @@ impl InspectServer {
                 let (entries, meta) =
                     log_reader::read_agent_log(&base_dir, &slug, &session_id, &agent_id)
                         .map_err(InspectServer::to_mcp_error)?;
-                let result = analysis::analyze_agent(&entries, &meta);
+                let mut result = analysis::analyze_agent(&entries, &meta);
+
+                // MainThread JSONL には agentId フィールドがないため agent_id が空になる。
+                // req.agent_id（= session_uuid）で補完する。
+                if result.agent_id.is_empty() {
+                    result.agent_id = agent_id.clone();
+                }
 
                 if is_json {
                     let json = serde_json::to_string_pretty(&result).map_err(|e| {
@@ -324,7 +330,7 @@ impl InspectServer {
 
     #[tool(
         name = "inspect_agent_index",
-        description = "Return a line-level table of contents for an agent log. Shows role, kind, bytes, timestamp, and preview for each JSONL line. Use the line numbers with inspect_agent_fetch to retrieve raw content.",
+        description = "Return a line-level table of contents for an agent log. Shows role, kind, bytes, timestamp, and preview for each JSONL line. Use the line numbers with inspect_agent_fetch to retrieve raw content. Pass session_uuid as agent_id to index the main thread log.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -369,7 +375,7 @@ impl InspectServer {
 
     #[tool(
         name = "inspect_agent_fetch",
-        description = "Fetch raw agent log lines as Markdown. Specify start_line and end_line from inspect_agent_index output. Supports budget control via max_bytes and tool_result elision.",
+        description = "Fetch raw agent log lines as Markdown. Specify start_line and end_line from inspect_agent_index output. Supports budget control via max_bytes and tool_result elision. Pass session_uuid as agent_id to fetch from the main thread log.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
