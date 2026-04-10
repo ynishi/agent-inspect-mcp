@@ -13,7 +13,9 @@ pub struct FetchParams {
     pub include_types: Option<Vec<String>>,
 }
 
-/// fetch の出力
+/// fetch の出力。returned_bytes / truncated / next_cursor は Markdown ヘッダに埋め込み済み。
+/// 呼び出し側テストからも参照される。
+#[allow(dead_code)]
 pub struct FetchResult {
     pub markdown: String,
     pub returned_bytes: usize,
@@ -48,14 +50,19 @@ pub fn build_fetch_markdown(
         }
 
         // 3. budget チェック
-        if used_bytes + entry.raw_line_bytes > params.max_bytes {
+        let over_budget = used_bytes + entry.raw_line_bytes > params.max_bytes;
+        if over_budget && used_bytes > 0 {
+            // 既に1件以上取り込み済み: ここで打ち切る
             truncated = true;
             next_cursor = Some(entry.line_no);
             break;
         }
+        // over_budget && used_bytes == 0 の場合: 単一エントリが budget を超えるケース。
+        // 呼び出し側が next_cursor で再フェッチしても同じエントリを返す無限ループを
+        // 防ぐため、このエントリを1件だけ取り込んで前進する（ステップ4で処理）。
 
         // 4. エントリを Markdown に追加
-        let kind = entry_kind_label(entry);
+        let kind = crate::domain::index::compute_kind(entry);
         let ts = entry.timestamp.as_deref().unwrap_or("-");
         body.push_str(&format!(
             "## line {} — {} / {} ({}B, {})\n\n",
@@ -65,6 +72,13 @@ pub fn build_fetch_markdown(
         body.push_str("\n\n");
 
         used_bytes += entry.raw_line_bytes;
+
+        if over_budget {
+            // used_bytes == 0 だったケース: 1件取り込み済み。次のカーソルで前進。
+            truncated = true;
+            next_cursor = Some(entry.line_no + 1);
+            break;
+        }
     }
 
     let next_cursor_str = match next_cursor {
@@ -111,20 +125,6 @@ fn block_type_key(block: &ContentBlock) -> &'static str {
         ContentBlock::ToolUse { .. } => "tool_use",
         ContentBlock::ToolResult { .. } => "tool_result",
         ContentBlock::Thinking { .. } => "thinking",
-    }
-}
-
-/// entry の kind ラベル（ヘッダ表示用。index.rs の compute_kind と同等だが fetch 内でも必要）
-fn entry_kind_label(entry: &LogEntry) -> String {
-    let content = entry.message.as_ref().and_then(|m| m.content.as_ref());
-    match content {
-        None => "-".to_string(),
-        Some(MessageContent::Text(_)) => "text".to_string(),
-        Some(MessageContent::Blocks(blocks)) => match blocks.len() {
-            0 => "empty".to_string(),
-            1 => blocks[0].kind_label(),
-            n => format!("mixed x{n}"),
-        },
     }
 }
 
@@ -449,6 +449,60 @@ mod tests {
     fn test_longest_backtick_run_mixed() {
         // "``" then "````" → max is 4
         assert_eq!(longest_backtick_run("``foo````bar`"), 4);
+    }
+
+    // --- 単一エントリが budget を超えるケース ---
+
+    #[test]
+    fn test_single_entry_exceeds_budget_still_returned() {
+        // 単一エントリが max_bytes を超える場合でも1件取り込まれ、next_cursor が前進する
+        let entries = vec![make_text_entry(1, 10000, "big entry")];
+        let params = FetchParams {
+            max_bytes: 500,
+            ..default_params()
+        };
+        let result = build_fetch_markdown(&entries, "file.jsonl", "agent1", &params);
+        assert!(
+            result.markdown.contains("## line 1"),
+            "1件のエントリが取り込まれるべき"
+        );
+        assert!(result.truncated, "truncated が true であるべき");
+        assert_eq!(
+            result.next_cursor,
+            Some(2),
+            "next_cursor は line_no + 1 = 2 であるべき"
+        );
+        assert_eq!(
+            result.returned_bytes, 10000,
+            "returned_bytes はエントリのバイト数と一致するべき"
+        );
+    }
+
+    #[test]
+    fn test_single_entry_exceeds_budget_then_next_is_blocked() {
+        // 最初のエントリが budget 超過: line 1 のみ取り込まれ、line 2 は含まれない
+        let entries = vec![
+            make_text_entry(1, 10000, "big"),
+            make_text_entry(2, 100, "small"),
+        ];
+        let params = FetchParams {
+            max_bytes: 500,
+            ..default_params()
+        };
+        let result = build_fetch_markdown(&entries, "file.jsonl", "agent1", &params);
+        assert!(
+            result.markdown.contains("## line 1"),
+            "line 1 は取り込まれるべき"
+        );
+        assert!(
+            !result.markdown.contains("## line 2"),
+            "line 2 は取り込まれないべき"
+        );
+        assert_eq!(
+            result.next_cursor,
+            Some(2),
+            "next_cursor は 2 (line 2 の取得を促す)"
+        );
     }
 
     // --- Markdown ヘッダ構造テスト ---

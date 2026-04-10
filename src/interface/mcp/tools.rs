@@ -196,8 +196,8 @@ impl InspectServer {
             output.push_str(&format!(
                 " {:<3} | {:<26} | {:<18} | {:>4} | {:>5} | {:>9} | {:>6} | {:>4.0}%\n",
                 i + 1,
-                truncate(&a.agent_id, 26),
-                truncate(&a.agent_type, 18),
+                crate::domain::index::truncate_str(&a.agent_id, 26),
+                crate::domain::index::truncate_str(&a.agent_type, 18),
                 a.message_count,
                 a.tool_use_count,
                 format_tokens(a.peak_context_tokens),
@@ -418,10 +418,6 @@ impl InspectServer {
             &params,
         );
 
-        // returned_bytes / truncated / next_cursor はMarkdown本文ヘッダに既に含まれる。
-        // クレートの dead_code lint を満足させるため参照する。
-        let _ = (result.returned_bytes, result.truncated, result.next_cursor);
-
         Ok(CallToolResult::success(vec![rmcp::model::Content::text(
             result.markdown,
         )]))
@@ -447,15 +443,6 @@ fn format_tokens(tokens: u64) -> String {
         format!("{:.1}k", tokens as f64 / 1000.0)
     } else {
         format!("{tokens}")
-    }
-}
-
-/// 文字列を最大幅に切り詰める
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", &s[..max - 1])
     }
 }
 
@@ -550,22 +537,5 @@ mod tests {
     #[test]
     fn test_format_tokens_large() {
         assert_eq!(format_tokens(12345), "12.3k");
-    }
-
-    #[test]
-    fn test_truncate_short_string() {
-        assert_eq!(truncate("hello", 10), "hello");
-    }
-
-    #[test]
-    fn test_truncate_exact_length() {
-        assert_eq!(truncate("hello", 5), "hello");
-    }
-
-    #[test]
-    fn test_truncate_over_length() {
-        let result = truncate("hello world", 5);
-        // max-1 = 4 chars + "…"
-        assert_eq!(result, "hell…");
     }
 }

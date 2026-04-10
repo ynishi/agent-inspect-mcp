@@ -111,7 +111,7 @@ pub fn format_index_table(
 // ----------------------------------------------------------------
 
 /// LogEntry の message.content から kind ラベルを決定する
-fn compute_kind(entry: &LogEntry) -> String {
+pub(crate) fn compute_kind(entry: &LogEntry) -> String {
     let content = entry.message.as_ref().and_then(|m| m.content.as_ref());
 
     match content {
@@ -185,7 +185,7 @@ fn compute_preview(entry: &LogEntry) -> Option<String> {
 }
 
 /// 文字列を最大 max_chars 文字で truncate し、超過時は末尾 `…` を付ける
-fn truncate_str(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_str(s: &str, max_chars: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
     if chars.len() <= max_chars {
         s.to_string()
@@ -465,5 +465,18 @@ mod tests {
         let result = truncate_str("abcdefgh", 5);
         assert_eq!(result.chars().count(), 5);
         assert!(result.ends_with('…'));
+    }
+
+    #[test]
+    fn test_truncate_str_multibyte_no_panic() {
+        // agent_type に日本語が含まれても panic しないこと
+        let s = "日本語エージェント種別";
+        let result = truncate_str(s, 5);
+        // 5文字以内に収まり、末尾が '…' になること
+        assert_eq!(result.chars().count(), 5);
+        assert!(result.ends_with('…'));
+        // 短い場合はそのまま返ること
+        let short = "日本語";
+        assert_eq!(truncate_str(short, 10), short);
     }
 }

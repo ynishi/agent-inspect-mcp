@@ -1,10 +1,12 @@
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::Serialize;
 
 use crate::domain::error::DomainError;
-use crate::domain::log_entry::{AgentMeta, ContentBlock, LogEntry, MessageContent};
+use crate::domain::log_entry::{AgentMeta, LogEntry};
+use crate::domain::stats::{ContentBlockStats, LargeBlock, compute_agent_detail_stats};
 
 /// セッション情報
 #[derive(Debug, Clone, Serialize, Default)]
@@ -43,29 +45,6 @@ pub struct AgentInfo {
     pub line_count: Option<usize>,
     pub content_block_stats: Option<ContentBlockStats>,
     pub top_large_blocks: Option<Vec<LargeBlock>>,
-}
-
-/// content block の種別別カウント・バイト集計
-#[derive(Debug, Clone, Serialize, Default)]
-pub struct ContentBlockStats {
-    pub text_count: usize,
-    pub tool_use_count: usize,
-    pub tool_result_count: usize,
-    pub thinking_count: usize,
-    pub text_bytes: usize,
-    pub tool_use_bytes: usize,
-    pub tool_result_bytes: usize,
-    pub thinking_bytes: usize,
-}
-
-/// バイト数上位のブロック情報
-#[derive(Debug, Clone, Serialize)]
-pub struct LargeBlock {
-    pub line_no: usize,
-    pub bytes: usize,
-    pub r#type: String,
-    pub tool_name: Option<String>,
-    pub preview: String,
 }
 
 /// ~/.claude/projects ディレクトリのパスを返す
@@ -184,8 +163,9 @@ pub fn list_sessions(
             total_output_tokens,
             peak_context_tokens,
         ) = if with_detail {
+            // with_detail=false でも file_bytes / line_count は常に Some(...) になった
             let detail_list =
-                list_agents(base_dir, project_slug, &dir_name, true).unwrap_or_default();
+                list_agents(base_dir, project_slug, &dir_name, false).unwrap_or_default();
             let tb: u64 = detail_list.iter().filter_map(|a| a.file_bytes).sum();
             let tl: usize = detail_list.iter().filter_map(|a| a.line_count).sum();
             let tm: usize = detail_list.iter().map(|a| a.message_count).sum();
@@ -229,7 +209,8 @@ pub fn list_sessions(
 }
 
 /// セッション内のエージェント一覧を取得する
-/// with_detail=true の場合、content block 統計・ファイル情報を付与する
+/// file_path / file_bytes / line_count は常に Some(...) で返す（軽量計算）。
+/// with_detail=true の場合は追加で content_block_stats / top_large_blocks も計算する（重い計算）。
 pub fn list_agents(
     base_dir: &Path,
     project_slug: &str,
@@ -299,16 +280,18 @@ pub fn list_agents(
 
         let (peak_ctx, total_out, cache_rate) = compute_usage_summary(&entries);
 
-        let (file_path_opt, file_bytes_opt, line_count_opt, block_stats_opt, large_blocks_opt) =
-            if with_detail {
-                let fp = jsonl_path.to_string_lossy().to_string();
-                let fb = std::fs::metadata(&jsonl_path).ok().map(|m| m.len());
-                let lc = Some(entries.len());
-                let (stats, large) = compute_agent_detail_stats(&entries);
-                (Some(fp), fb, lc, Some(stats), Some(large))
-            } else {
-                (None, None, None, None, None)
-            };
+        // file_path / file_bytes / line_count は軽量計算のため with_detail に関係なく常に埋める
+        let file_path_opt = Some(jsonl_path.to_string_lossy().to_string());
+        let file_bytes_opt = std::fs::metadata(&jsonl_path).ok().map(|m| m.len());
+        let line_count_opt = Some(entries.len());
+
+        // block-level statistics は重い計算のため with_detail でのみ計算する
+        let (block_stats_opt, large_blocks_opt) = if with_detail {
+            let (stats, large) = compute_agent_detail_stats(&entries);
+            (Some(stats), Some(large))
+        } else {
+            (None, None)
+        };
 
         agents.push(AgentInfo {
             agent_id,
@@ -330,91 +313,6 @@ pub fn list_agents(
     }
 
     Ok(agents)
-}
-
-/// (bytes, line_no, type_key, tool_name, preview)
-type BlockRecord = (usize, usize, String, Option<String>, String);
-
-/// エントリ群からブロックリストと ContentBlockStats を収集する
-fn collect_blocks(entries: &[LogEntry]) -> (ContentBlockStats, Vec<BlockRecord>) {
-    let mut stats = ContentBlockStats::default();
-    let mut block_list: Vec<BlockRecord> = Vec::new();
-
-    for entry in entries {
-        let content = entry.message.as_ref().and_then(|m| m.content.as_ref());
-        let blocks: Vec<&ContentBlock> = match content {
-            None => continue,
-            Some(MessageContent::Text(_)) => continue,
-            Some(MessageContent::Blocks(b)) => b.iter().collect(),
-        };
-
-        for block in blocks {
-            let b = block.block_bytes();
-            let (type_key, tool_name, preview) = match block {
-                ContentBlock::Text { text } => {
-                    stats.text_count += 1;
-                    stats.text_bytes += b;
-                    ("text".to_string(), None, text.chars().take(80).collect())
-                }
-                ContentBlock::ToolUse { name, input, .. } => {
-                    stats.tool_use_count += 1;
-                    stats.tool_use_bytes += b;
-                    let p: String = serde_json::to_string(input)
-                        .unwrap_or_default()
-                        .chars()
-                        .take(80)
-                        .collect();
-                    ("tool_use".to_string(), Some(name.clone()), p)
-                }
-                ContentBlock::ToolResult { content: c, .. } => {
-                    stats.tool_result_count += 1;
-                    stats.tool_result_bytes += b;
-                    let p: String = serde_json::to_string(c)
-                        .unwrap_or_default()
-                        .chars()
-                        .take(80)
-                        .collect();
-                    ("tool_result".to_string(), None, p)
-                }
-                ContentBlock::Thinking { thinking, .. } => {
-                    stats.thinking_count += 1;
-                    stats.thinking_bytes += b;
-                    (
-                        "thinking".to_string(),
-                        None,
-                        thinking.chars().take(80).collect(),
-                    )
-                }
-            };
-            block_list.push((b, entry.line_no, type_key, tool_name, preview));
-        }
-    }
-
-    (stats, block_list)
-}
-
-/// ブロックリストをバイト降順にソートして top 5 を LargeBlock に変換する
-fn build_large_blocks(mut block_list: Vec<BlockRecord>) -> Vec<LargeBlock> {
-    block_list.sort_by(|a, b| b.0.cmp(&a.0));
-    block_list
-        .into_iter()
-        .take(5)
-        .map(
-            |(bytes, line_no, type_key, tool_name, preview)| LargeBlock {
-                line_no,
-                bytes,
-                r#type: type_key,
-                tool_name,
-                preview,
-            },
-        )
-        .collect()
-}
-
-pub fn compute_agent_detail_stats(entries: &[LogEntry]) -> (ContentBlockStats, Vec<LargeBlock>) {
-    let (stats, block_list) = collect_blocks(entries);
-    let large_blocks = build_large_blocks(block_list);
-    (stats, large_blocks)
 }
 
 /// agent_id のバリデーション: 英数字・ハイフン・アンダースコアのみ許可
@@ -466,15 +364,17 @@ pub fn read_agent_log(
 /// JSONL ファイルを line_no / raw_line_bytes 付きで読み込む。
 /// パースエラー行はスキップするが、line_no は物理行番号（1-based）を維持する。
 pub fn read_log_with_lines(path: &Path) -> Result<Vec<LogEntry>, DomainError> {
-    let content = std::fs::read_to_string(path)?;
+    let file = std::fs::File::open(path)?;
+    let reader = BufReader::new(file);
     let mut out = Vec::new();
-    for (idx, line) in content.lines().enumerate() {
+    for (idx, line_result) in reader.lines().enumerate() {
+        let line = line_result?;
         if line.trim().is_empty() {
             continue;
         }
         let line_no = idx + 1; // 1-based
-        let raw_bytes = line.len(); // trailing \n は .lines() で既に除去済み
-        if let Ok(mut entry) = serde_json::from_str::<LogEntry>(line) {
+        let raw_bytes = line.len(); // BufReader::lines は trailing \n を除去済み
+        if let Ok(mut entry) = serde_json::from_str::<LogEntry>(&line) {
             entry.line_no = line_no;
             entry.raw_line_bytes = raw_bytes;
             out.push(entry);
@@ -791,106 +691,6 @@ mod tests {
         );
     }
 
-    // ─── compute_agent_detail_stats テスト ────────────────────────────
-
-    fn make_entries_mixed() -> Vec<LogEntry> {
-        use crate::domain::log_entry::{ContentBlock, Message, MessageContent};
-
-        vec![
-            LogEntry {
-                entry_type: "assistant".to_string(),
-                message: Some(Message {
-                    role: Some("assistant".to_string()),
-                    content: Some(MessageContent::Blocks(vec![
-                        ContentBlock::Text {
-                            text: "hello".to_string(),
-                        },
-                        ContentBlock::ToolUse {
-                            name: "Bash".to_string(),
-                            input: serde_json::json!({"command": "ls"}),
-                            id: "id1".to_string(),
-                        },
-                    ])),
-                    usage: None,
-                }),
-                line_no: 1,
-                raw_line_bytes: 200,
-                ..Default::default()
-            },
-            LogEntry {
-                entry_type: "user".to_string(),
-                message: Some(Message {
-                    role: Some("user".to_string()),
-                    content: Some(MessageContent::Blocks(vec![ContentBlock::ToolResult {
-                        tool_use_id: "id1".to_string(),
-                        content: serde_json::json!("result output"),
-                    }])),
-                    usage: None,
-                }),
-                line_no: 2,
-                raw_line_bytes: 100,
-                ..Default::default()
-            },
-        ]
-    }
-
-    #[test]
-    fn test_compute_agent_detail_stats_counts() {
-        let entries = make_entries_mixed();
-        let (stats, _) = compute_agent_detail_stats(&entries);
-        assert_eq!(stats.text_count, 1);
-        assert_eq!(stats.tool_use_count, 1);
-        assert_eq!(stats.tool_result_count, 1);
-        assert_eq!(stats.thinking_count, 0);
-    }
-
-    #[test]
-    fn test_compute_agent_detail_stats_top_5_limit() {
-        use crate::domain::log_entry::{ContentBlock, Message, MessageContent};
-
-        // 6ブロックを生成して top 5 のみ返ることを確認
-        let blocks: Vec<ContentBlock> = (0..6)
-            .map(|i| ContentBlock::Text {
-                text: "x".repeat(i * 10 + 10),
-            })
-            .collect();
-
-        let entry = LogEntry {
-            entry_type: "assistant".to_string(),
-            message: Some(Message {
-                role: Some("assistant".to_string()),
-                content: Some(MessageContent::Blocks(blocks)),
-                usage: None,
-            }),
-            line_no: 1,
-            raw_line_bytes: 500,
-            ..Default::default()
-        };
-
-        let (_, large_blocks) = compute_agent_detail_stats(&[entry]);
-        assert_eq!(large_blocks.len(), 5);
-        // 先頭は最大バイトのブロック
-        assert!(
-            large_blocks[0].bytes >= large_blocks[1].bytes,
-            "blocks should be sorted by bytes descending"
-        );
-    }
-
-    #[test]
-    fn test_compute_agent_detail_stats_bytes_descending_order() {
-        let entries = make_entries_mixed();
-        let (_, large_blocks) = compute_agent_detail_stats(&entries);
-        // 複数ある場合は降順
-        for w in large_blocks.windows(2) {
-            assert!(
-                w[0].bytes >= w[1].bytes,
-                "large_blocks not sorted descending: {} < {}",
-                w[0].bytes,
-                w[1].bytes
-            );
-        }
-    }
-
     // ─── Serialize smoke テスト ────────────────────────────────────────
 
     #[test]
@@ -905,6 +705,66 @@ mod tests {
         let info = SessionInfo::default();
         let json = serde_json::to_string(&info).expect("serialize SessionInfo failed");
         assert!(json.contains("session_id"));
+    }
+
+    // ─── list_agents file_path / file_bytes / line_count テスト ──────────
+
+    /// テスト用の project ディレクトリ構造を一時ディレクトリに構築する
+    /// 返値: (tempdir の PathBuf, project_slug, session_id)
+    fn setup_temp_project(jsonl_content: &str) -> (PathBuf, String, String) {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!(
+            "agent_inspect_test_{:?}",
+            std::thread::current().id()
+        ));
+        let project_slug = "test-project".to_string();
+        let session_id = "12345678-1234-1234-1234-123456789abc".to_string();
+        let agent_id = "agent-0001";
+
+        let subagents_dir = base.join(&project_slug).join(&session_id).join("subagents");
+        std::fs::create_dir_all(&subagents_dir).expect("create_dir_all failed");
+
+        let jsonl_path = subagents_dir.join(format!("{agent_id}.jsonl"));
+        let mut f = std::fs::File::create(&jsonl_path).expect("create jsonl failed");
+        writeln!(f, "{jsonl_content}").expect("write failed");
+
+        (base, project_slug, session_id)
+    }
+
+    #[test]
+    fn test_list_agents_includes_file_stats_without_detail() {
+        // with_detail=false でも file_path / file_bytes / line_count が Some(...) であること
+        let line = r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let (base, project_slug, session_id) = setup_temp_project(line);
+
+        let agents =
+            list_agents(&base, &project_slug, &session_id, false).expect("list_agents failed");
+
+        // クリーンアップ
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(!agents.is_empty(), "エージェントが1件以上あるべき");
+        let agent = &agents[0];
+        assert!(
+            agent.file_path.is_some(),
+            "file_path は Some であるべき（with_detail=false でも）"
+        );
+        assert!(
+            agent.file_bytes.is_some(),
+            "file_bytes は Some であるべき（with_detail=false でも）"
+        );
+        assert!(
+            agent.line_count.is_some(),
+            "line_count は Some であるべき（with_detail=false でも）"
+        );
+        assert!(
+            agent.content_block_stats.is_none(),
+            "content_block_stats は None であるべき（with_detail=false のとき）"
+        );
+        assert!(
+            agent.top_large_blocks.is_none(),
+            "top_large_blocks は None であるべき（with_detail=false のとき）"
+        );
     }
 
     #[test]
