@@ -67,21 +67,17 @@ pub enum ContentBlock {
     ToolUse {
         name: String,
         input: serde_json::Value,
-        #[allow(dead_code)]
         id: String,
     },
     #[serde(rename = "tool_result")]
     ToolResult {
-        #[allow(dead_code)]
         tool_use_id: String,
-        #[allow(dead_code)]
         content: serde_json::Value,
     },
     #[serde(rename = "thinking")]
     Thinking {
         thinking: String,
         #[serde(default)]
-        #[allow(dead_code)]
         signature: Option<String>,
     },
 }
