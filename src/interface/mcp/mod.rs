@@ -58,10 +58,13 @@ impl ServerHandler for InspectServer {
                  Typical workflow:\n\
                  1. list_sessions(project_slug?) — list sessions for a project\n\
                  2. list_agents(project_slug?, session_id?) — list agents in a session\n\
-                 3. inspect_agent(project_slug?, session_id?, agent_id) — detailed analysis of a single agent\n\
+                 3. inspect_agent(project_slug?, session_id?, agent_id) — high-level stats for a single agent\n\
+                 4. inspect_agent_index(agent_id, ...) — line-level table of contents for an agent log\n\
+                 5. inspect_agent_fetch(agent_id, start_line, end_line, ...) — fetch raw log lines as Markdown\n\
                  \n\
                  project_slug defaults to the current working directory.\n\
-                 session_id defaults to the latest session."
+                 session_id defaults to the latest session.\n\
+                 All list/inspect tools accept format=\"json\" for structured output."
                     .to_string(),
             ),
         }

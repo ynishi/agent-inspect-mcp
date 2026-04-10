@@ -12,6 +12,8 @@ use crate::infra::log_reader;
 struct ListSessionsRequest {
     /// Project slug (e.g. "-Users-foo-projects-myproject"). Defaults to derived from CWD.
     project_slug: Option<String>,
+    /// Output format: "text" (default) | "json"
+    format: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -20,6 +22,8 @@ struct ListAgentsRequest {
     project_slug: Option<String>,
     /// Session ID (UUID). Defaults to the current session (detected via mtime).
     session_id: Option<String>,
+    /// Output format: "text" (default) | "json"
+    format: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -32,6 +36,42 @@ struct InspectAgentRequest {
     agent_id: Option<String>,
     /// If true, include timeline and duplicate detection (default: false).
     detail: Option<bool>,
+    /// Output format: "text" (default) | "json"
+    format: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct InspectAgentIndexRequest {
+    /// Project slug (e.g. "-Users-foo-projects-myproject"). Defaults to derived from CWD.
+    project_slug: Option<String>,
+    /// Session ID (UUID). Defaults to the current session (detected via mtime).
+    session_id: Option<String>,
+    /// Agent ID to inspect.
+    agent_id: String,
+    /// Include preview column in table (default: true).
+    include_preview: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct InspectAgentFetchRequest {
+    /// Project slug (e.g. "-Users-foo-projects-myproject"). Defaults to derived from CWD.
+    project_slug: Option<String>,
+    /// Session ID (UUID). Defaults to the current session (detected via mtime).
+    session_id: Option<String>,
+    /// Agent ID to inspect.
+    agent_id: String,
+    /// Start line number (1-based, inclusive). Use inspect_agent_index to find line numbers.
+    start_line: usize,
+    /// End line number (1-based, inclusive).
+    end_line: usize,
+    /// Max bytes to return (default: 200_000).
+    max_bytes: Option<usize>,
+    /// Elide tool_result blocks larger than this many bytes (default: 8_192).
+    elide_over_bytes: Option<usize>,
+    /// If true, include full tool_result content (default: false).
+    include_tool_results: Option<bool>,
+    /// Filter entries by content type: "text", "tool_use", "tool_result", "thinking".
+    include_types: Option<Vec<String>>,
 }
 
 // ─── Tools ───────────────────────────────────────────────
@@ -60,8 +100,20 @@ impl InspectServer {
             None => log_reader::project_slug_from_cwd().map_err(InspectServer::to_mcp_error)?,
         };
 
-        let sessions =
-            log_reader::list_sessions(&base_dir, &slug).map_err(InspectServer::to_mcp_error)?;
+        let is_json = req.format.as_deref() == Some("json");
+
+        if is_json {
+            let data = log_reader::list_sessions(&base_dir, &slug, true)
+                .map_err(InspectServer::to_mcp_error)?;
+            let json = serde_json::to_string_pretty(&data)
+                .map_err(|e| rmcp::ErrorData::internal_error(format!("serialize: {e}"), None))?;
+            return Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+                json,
+            )]));
+        }
+
+        let sessions = log_reader::list_sessions(&base_dir, &slug, false)
+            .map_err(InspectServer::to_mcp_error)?;
 
         if sessions.is_empty() {
             return Ok(CallToolResult::success(vec![rmcp::model::Content::text(
@@ -112,7 +164,19 @@ impl InspectServer {
 
         let session_id = resolve_session_id(req.session_id, &base_dir, &slug)?;
 
-        let agents = log_reader::list_agents(&base_dir, &slug, &session_id)
+        let is_json = req.format.as_deref() == Some("json");
+
+        if is_json {
+            let data = log_reader::list_agents(&base_dir, &slug, &session_id, true)
+                .map_err(InspectServer::to_mcp_error)?;
+            let json = serde_json::to_string_pretty(&data)
+                .map_err(|e| rmcp::ErrorData::internal_error(format!("serialize: {e}"), None))?;
+            return Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+                json,
+            )]));
+        }
+
+        let agents = log_reader::list_agents(&base_dir, &slug, &session_id, false)
             .map_err(InspectServer::to_mcp_error)?;
 
         if agents.is_empty() {
@@ -171,6 +235,7 @@ impl InspectServer {
 
         let session_id = resolve_session_id(req.session_id, &base_dir, &slug)?;
         let detail = req.detail.unwrap_or(false);
+        let is_json = req.format.as_deref() == Some("json");
 
         match req.agent_id {
             Some(agent_id) => {
@@ -179,6 +244,16 @@ impl InspectServer {
                     log_reader::read_agent_log(&base_dir, &slug, &session_id, &agent_id)
                         .map_err(InspectServer::to_mcp_error)?;
                 let result = analysis::analyze_agent(&entries, &meta);
+
+                if is_json {
+                    let json = serde_json::to_string_pretty(&result).map_err(|e| {
+                        rmcp::ErrorData::internal_error(format!("serialize: {e}"), None)
+                    })?;
+                    return Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+                        json,
+                    )]));
+                }
+
                 let output = format_report(&result, detail);
                 Ok(CallToolResult::success(vec![rmcp::model::Content::text(
                     output,
@@ -186,12 +261,21 @@ impl InspectServer {
             }
             None => {
                 // 全Agent stats
-                let agents = log_reader::list_agents(&base_dir, &slug, &session_id)
+                let agents = log_reader::list_agents(&base_dir, &slug, &session_id, is_json)
                     .map_err(InspectServer::to_mcp_error)?;
 
                 if agents.is_empty() {
                     return Ok(CallToolResult::success(vec![rmcp::model::Content::text(
                         format!("No agents found in session: {session_id}"),
+                    )]));
+                }
+
+                if is_json {
+                    let json = serde_json::to_string_pretty(&agents).map_err(|e| {
+                        rmcp::ErrorData::internal_error(format!("serialize: {e}"), None)
+                    })?;
+                    return Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+                        json,
                     )]));
                 }
 
@@ -236,6 +320,111 @@ impl InspectServer {
                 )]))
             }
         }
+    }
+
+    #[tool(
+        name = "inspect_agent_index",
+        description = "Return a line-level table of contents for an agent log. Shows role, kind, bytes, timestamp, and preview for each JSONL line. Use the line numbers with inspect_agent_fetch to retrieve raw content.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn inspect_agent_index(
+        &self,
+        Parameters(req): Parameters<InspectAgentIndexRequest>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let base_dir = log_reader::claude_projects_dir().ok_or_else(|| {
+            rmcp::ErrorData::internal_error("could not determine home directory", None)
+        })?;
+
+        let slug = match req.project_slug {
+            Some(s) => s,
+            None => log_reader::project_slug_from_cwd().map_err(InspectServer::to_mcp_error)?,
+        };
+
+        let session_id = resolve_session_id(req.session_id, &base_dir, &slug)?;
+        let include_preview = req.include_preview.unwrap_or(true);
+
+        let (path, entries, _meta) =
+            log_reader::read_agent_log_with_lines(&base_dir, &slug, &session_id, &req.agent_id)
+                .map_err(InspectServer::to_mcp_error)?;
+
+        let index_entries = crate::domain::index::build_index(&entries, include_preview);
+        let total_bytes: usize = entries.iter().map(|e| e.raw_line_bytes).sum();
+        let table = crate::domain::index::format_index_table(
+            &path.to_string_lossy(),
+            &req.agent_id,
+            &session_id,
+            total_bytes,
+            &index_entries,
+            include_preview,
+        );
+
+        Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+            table,
+        )]))
+    }
+
+    #[tool(
+        name = "inspect_agent_fetch",
+        description = "Fetch raw agent log lines as Markdown. Specify start_line and end_line from inspect_agent_index output. Supports budget control via max_bytes and tool_result elision.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn inspect_agent_fetch(
+        &self,
+        Parameters(req): Parameters<InspectAgentFetchRequest>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if req.start_line == 0 || req.start_line > req.end_line {
+            return Err(rmcp::ErrorData::invalid_params(
+                "start_line must be >= 1 and <= end_line",
+                None,
+            ));
+        }
+
+        let base_dir = log_reader::claude_projects_dir().ok_or_else(|| {
+            rmcp::ErrorData::internal_error("could not determine home directory", None)
+        })?;
+
+        let slug = match req.project_slug {
+            Some(s) => s,
+            None => log_reader::project_slug_from_cwd().map_err(InspectServer::to_mcp_error)?,
+        };
+
+        let session_id = resolve_session_id(req.session_id, &base_dir, &slug)?;
+
+        let (path, entries, _meta) =
+            log_reader::read_agent_log_with_lines(&base_dir, &slug, &session_id, &req.agent_id)
+                .map_err(InspectServer::to_mcp_error)?;
+
+        let params = crate::domain::fetch::FetchParams {
+            start_line: req.start_line,
+            end_line: req.end_line,
+            max_bytes: req.max_bytes.unwrap_or(200_000),
+            elide_over_bytes: req.elide_over_bytes.unwrap_or(8_192),
+            include_tool_results: req.include_tool_results.unwrap_or(false),
+            include_types: req.include_types,
+        };
+
+        let result = crate::domain::fetch::build_fetch_markdown(
+            &entries,
+            &path.to_string_lossy(),
+            &req.agent_id,
+            &params,
+        );
+
+        // returned_bytes / truncated / next_cursor はMarkdown本文ヘッダに既に含まれる。
+        // クレートの dead_code lint を満足させるため参照する。
+        let _ = (result.returned_bytes, result.truncated, result.next_cursor);
+
+        Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+            result.markdown,
+        )]))
     }
 }
 
@@ -340,4 +529,43 @@ fn format_report(a: &analysis::AgentAnalysis, detail: bool) -> String {
     }
 
     out
+}
+
+// ─── Tests ───────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_tokens_below_thousand() {
+        assert_eq!(format_tokens(999), "999");
+    }
+
+    #[test]
+    fn test_format_tokens_at_thousand() {
+        assert_eq!(format_tokens(1000), "1.0k");
+    }
+
+    #[test]
+    fn test_format_tokens_large() {
+        assert_eq!(format_tokens(12345), "12.3k");
+    }
+
+    #[test]
+    fn test_truncate_short_string() {
+        assert_eq!(truncate("hello", 10), "hello");
+    }
+
+    #[test]
+    fn test_truncate_exact_length() {
+        assert_eq!(truncate("hello", 5), "hello");
+    }
+
+    #[test]
+    fn test_truncate_over_length() {
+        let result = truncate("hello world", 5);
+        // max-1 = 4 chars + "…"
+        assert_eq!(result, "hell…");
+    }
 }
