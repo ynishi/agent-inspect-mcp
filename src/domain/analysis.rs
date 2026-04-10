@@ -284,6 +284,7 @@ fn build_timeline(entries: &[LogEntry]) -> Vec<TimelineEntry> {
                             });
                         }
                         ContentBlock::ToolResult { .. } => {}
+                        ContentBlock::Thinking { .. } => {}
                     }
                 }
             }

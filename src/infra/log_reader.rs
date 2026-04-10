@@ -279,15 +279,78 @@ pub fn read_agent_log(
     Ok((entries, meta))
 }
 
-/// JSONL ファイルを読み込む。パースエラー行はスキップする
-pub fn read_log(path: &Path) -> Result<Vec<LogEntry>, DomainError> {
+/// JSONL ファイルを line_no / raw_line_bytes 付きで読み込む。
+/// パースエラー行はスキップするが、line_no は物理行番号（1-based）を維持する。
+pub fn read_log_with_lines(path: &Path) -> Result<Vec<LogEntry>, DomainError> {
     let content = std::fs::read_to_string(path)?;
-    let entries = content
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str::<LogEntry>(line).ok())
-        .collect();
-    Ok(entries)
+    let mut out = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let line_no = idx + 1; // 1-based
+        let raw_bytes = line.len(); // trailing \n は .lines() で既に除去済み
+        if let Ok(mut entry) = serde_json::from_str::<LogEntry>(line) {
+            entry.line_no = line_no;
+            entry.raw_line_bytes = raw_bytes;
+            out.push(entry);
+        }
+        // パース失敗行は飛ばす（line_no は飛び番になる）
+    }
+    Ok(out)
+}
+
+/// JSONL ファイルを読み込む。パースエラー行はスキップする（後方互換 thin wrapper）
+pub fn read_log(path: &Path) -> Result<Vec<LogEntry>, DomainError> {
+    read_log_with_lines(path)
+}
+
+/// エージェントの JSONL ファイルパスを検証して返す
+#[allow(dead_code)]
+pub fn agent_log_path(
+    base_dir: &Path,
+    project_slug: &str,
+    session_id: &str,
+    agent_id: &str,
+) -> Result<PathBuf, DomainError> {
+    validate_agent_id(agent_id)?;
+    let path = base_dir
+        .join(project_slug)
+        .join(session_id)
+        .join("subagents")
+        .join(format!("{agent_id}.jsonl"));
+    if !path.exists() {
+        return Err(DomainError::AgentNotFound(agent_id.to_string()));
+    }
+    Ok(path)
+}
+
+/// エージェントのログ（PathBuf, LogEntry 列, AgentMeta）を line_no 付きで読み込む
+#[allow(dead_code)]
+pub fn read_agent_log_with_lines(
+    base_dir: &Path,
+    project_slug: &str,
+    session_id: &str,
+    agent_id: &str,
+) -> Result<(PathBuf, Vec<LogEntry>, AgentMeta), DomainError> {
+    let path = agent_log_path(base_dir, project_slug, session_id, agent_id)?;
+    let entries = read_log_with_lines(&path)?;
+
+    let subagents_dir = base_dir
+        .join(project_slug)
+        .join(session_id)
+        .join("subagents");
+    let meta_path = subagents_dir.join(format!("{agent_id}.meta.json"));
+    let meta = if meta_path.exists() {
+        std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    } else {
+        AgentMeta::default()
+    };
+
+    Ok((path, entries, meta))
 }
 
 // ─── Internal helpers ─────────────────────────────────────
@@ -404,6 +467,7 @@ fn count_tool_uses(entries: &[LogEntry]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn test_project_slug_from_path() {
@@ -424,5 +488,124 @@ mod tests {
         assert!(!is_uuid_format("not-a-uuid"));
         assert!(!is_uuid_format("121a57c5-f09a-422a-9918"));
         assert!(!is_uuid_format("agent-aa15707e3a06dfe65"));
+    }
+
+    // ─── read_log_with_lines テスト ─────────────────────────────
+
+    /// 一時 JSONL ファイルを作成し、パスを返す。テスト終了時に呼び出し側で削除すること。
+    fn write_temp_jsonl(lines: &[&str]) -> PathBuf {
+        use std::env::temp_dir;
+        // スレッドごとに一意なファイル名を生成
+        let id = std::thread::current().id();
+        let path = temp_dir().join(format!("test_log_{id:?}.jsonl"));
+        let mut f = std::fs::File::create(&path).expect("tempfile creation failed");
+        for line in lines {
+            writeln!(f, "{line}").expect("write failed");
+        }
+        path
+    }
+
+    #[test]
+    fn test_read_log_with_lines_line_no_continuous() {
+        // 空行なし・全行パース成功の場合、line_no が 1-based で連続する
+        let lines = [
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z"}"#,
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:01Z"}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:02Z"}"#,
+        ];
+        let path = write_temp_jsonl(&lines);
+        let entries = read_log_with_lines(&path).expect("read failed");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].line_no, 1);
+        assert_eq!(entries[1].line_no, 2);
+        assert_eq!(entries[2].line_no, 3);
+    }
+
+    #[test]
+    fn test_read_log_with_lines_skip_empty_lines() {
+        // 空行があっても後続行の line_no は物理行番号を維持する
+        let lines = [r#"{"type":"user"}"#, "", r#"{"type":"assistant"}"#];
+        let path = write_temp_jsonl(&lines);
+        let entries = read_log_with_lines(&path).expect("read failed");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].line_no, 1);
+        // 空行（物理行2）はスキップ。次の行は物理行3
+        assert_eq!(entries[1].line_no, 3);
+    }
+
+    #[test]
+    fn test_read_log_with_lines_raw_line_bytes_ascii() {
+        // ASCII のみの行でバイト数が文字数と一致する
+        let line = r#"{"type":"user"}"#;
+        let lines = [line];
+        let path = write_temp_jsonl(&lines);
+        let entries = read_log_with_lines(&path).expect("read failed");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].raw_line_bytes, line.len());
+    }
+
+    #[test]
+    fn test_read_log_with_lines_raw_line_bytes_multibyte() {
+        // マルチバイト文字（日本語）を含む行でバイト数が正確に計算される
+        let line = r#"{"type":"user","uuid":"日本語テスト"}"#;
+        let lines = [line];
+        let path = write_temp_jsonl(&lines);
+        let entries = read_log_with_lines(&path).expect("read failed");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(entries.len(), 1);
+        // line.len() は UTF-8 バイト長
+        assert_eq!(entries[0].raw_line_bytes, line.len());
+    }
+
+    #[test]
+    fn test_read_log_with_lines_parse_fail_preserves_line_no() {
+        // パース失敗行があっても後続行の line_no は物理行番号を維持する
+        let lines = [
+            r#"{"type":"user"}"#,      // 物理行 1: パース成功
+            r#"NOT_VALID_JSON"#,       // 物理行 2: パース失敗（スキップ）
+            r#"{"type":"assistant"}"#, // 物理行 3: パース成功
+        ];
+        let path = write_temp_jsonl(&lines);
+        let entries = read_log_with_lines(&path).expect("read failed");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].line_no, 1);
+        assert_eq!(entries[1].line_no, 3);
+    }
+
+    #[test]
+    fn test_read_log_backward_compatible() {
+        // read_log (thin wrapper) が read_log_with_lines と同じ件数を返す
+        let lines = [r#"{"type":"user"}"#, r#"{"type":"assistant"}"#];
+        let path = write_temp_jsonl(&lines);
+        let entries_new = read_log_with_lines(&path).expect("read_log_with_lines failed");
+        let entries_old = read_log(&path).expect("read_log failed");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(entries_new.len(), entries_old.len());
+    }
+
+    #[test]
+    fn test_agent_log_path_invalid_id() {
+        // path traversal や特殊文字を含む agent_id はエラーになる
+        let base = PathBuf::from("/tmp");
+        let result = agent_log_path(&base, "proj", "sess", "../evil");
+        assert!(
+            matches!(result, Err(DomainError::InvalidAgentId(_))),
+            "path traversal in agent_id should return InvalidAgentId"
+        );
+    }
+
+    #[test]
+    fn test_agent_log_path_not_found() {
+        // 存在しないファイルは AgentNotFound を返す
+        let base = PathBuf::from("/tmp");
+        let result = agent_log_path(&base, "proj", "sess", "nonexistent-agent");
+        assert!(
+            matches!(result, Err(DomainError::AgentNotFound(_))),
+            "nonexistent agent should return AgentNotFound"
+        );
     }
 }
