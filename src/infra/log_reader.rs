@@ -117,7 +117,10 @@ pub fn list_sessions(
     }
 
     let mut sessions = Vec::new();
+    // session_id を追跡して第2パスでの重複を避ける
+    let mut seen_session_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+    // 第1パス: UUID 形式ディレクトリを列挙
     let entries = std::fs::read_dir(&project_dir)?;
     for entry in entries {
         let entry = entry?;
@@ -139,21 +142,35 @@ pub fn list_sessions(
             continue;
         }
 
-        // subagents/ サブディレクトリを持つかチェック
+        // subagents/ サブディレクトリ または トップレベル {session_id}.jsonl のいずれかが存在すればよい
         let subagents_dir = path.join("subagents");
-        if !subagents_dir.is_dir() {
+        let main_thread_path = main_thread_log_path(base_dir, project_slug, &dir_name);
+        if !subagents_dir.is_dir() && !main_thread_path.exists() {
             continue;
         }
 
-        // エージェント数を取得
-        let agent_ids = list_agents_in_dir(&subagents_dir);
-        let agent_count = agent_ids.len();
+        seen_session_ids.insert(dir_name.clone());
 
         // mtime取得
         let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
 
-        // タイムスタンプ収集
-        let (earliest, latest) = collect_timestamps_for_session(&subagents_dir);
+        // エージェント一覧を取得（MainThread 含む）して agent_count / タイムスタンプを集計する
+        let agent_list = list_agents(base_dir, project_slug, &dir_name, false).unwrap_or_default();
+        let agent_count = agent_list.len();
+
+        // タイムスタンプは全エージェントの first/last から min/max を取る
+        let mut all_timestamps: Vec<String> = Vec::new();
+        for a in &agent_list {
+            if let Some(ts) = &a.first_timestamp {
+                all_timestamps.push(ts.clone());
+            }
+            if let Some(ts) = &a.last_timestamp {
+                all_timestamps.push(ts.clone());
+            }
+        }
+        all_timestamps.sort();
+        let earliest = all_timestamps.first().cloned();
+        let latest = all_timestamps.last().cloned();
 
         let (
             detail_agents,
@@ -163,7 +180,6 @@ pub fn list_sessions(
             total_output_tokens,
             peak_context_tokens,
         ) = if with_detail {
-            // with_detail=false でも file_bytes / line_count は常に Some(...) になった
             let detail_list =
                 list_agents(base_dir, project_slug, &dir_name, false).unwrap_or_default();
             let tb: u64 = detail_list.iter().filter_map(|a| a.file_bytes).sum();
@@ -202,6 +218,97 @@ pub fn list_sessions(
         });
     }
 
+    // 第2パス: セッションディレクトリが存在しない {uuid}.jsonl を列挙（dir-less セッション）
+    let entries2 = std::fs::read_dir(&project_dir)?;
+    for entry in entries2 {
+        let entry = entry?;
+        let path = entry.path();
+
+        // ファイルのみを対象とする
+        if !path.is_file() {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_uuid_format(stem) {
+            continue;
+        }
+        // 第1パスで既に処理済みのセッション ID はスキップ
+        if seen_session_ids.contains(stem) {
+            continue;
+        }
+
+        let session_id_str = stem.to_string();
+        let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
+
+        // list_agents はセッションディレクトリ不在でも main_thread_path 存在なら成功する
+        let agent_list =
+            list_agents(base_dir, project_slug, &session_id_str, false).unwrap_or_default();
+        let agent_count = agent_list.len();
+
+        let mut all_timestamps: Vec<String> = Vec::new();
+        for a in &agent_list {
+            if let Some(ts) = &a.first_timestamp {
+                all_timestamps.push(ts.clone());
+            }
+            if let Some(ts) = &a.last_timestamp {
+                all_timestamps.push(ts.clone());
+            }
+        }
+        all_timestamps.sort();
+        let earliest = all_timestamps.first().cloned();
+        let latest = all_timestamps.last().cloned();
+
+        let (
+            detail_agents,
+            total_bytes,
+            total_lines,
+            total_messages,
+            total_output_tokens,
+            peak_context_tokens,
+        ) = if with_detail {
+            let detail_list =
+                list_agents(base_dir, project_slug, &session_id_str, false).unwrap_or_default();
+            let tb: u64 = detail_list.iter().filter_map(|a| a.file_bytes).sum();
+            let tl: usize = detail_list.iter().filter_map(|a| a.line_count).sum();
+            let tm: usize = detail_list.iter().map(|a| a.message_count).sum();
+            let tot: u64 = detail_list.iter().map(|a| a.total_output_tokens).sum();
+            let peak: u64 = detail_list
+                .iter()
+                .map(|a| a.peak_context_tokens)
+                .max()
+                .unwrap_or(0);
+            (
+                Some(detail_list),
+                Some(tb),
+                Some(tl),
+                Some(tm),
+                Some(tot),
+                Some(peak),
+            )
+        } else {
+            (None, None, None, None, None, None)
+        };
+
+        sessions.push(SessionInfo {
+            session_id: session_id_str,
+            agent_count,
+            earliest_timestamp: earliest,
+            latest_timestamp: latest,
+            modified,
+            total_bytes,
+            total_lines,
+            total_messages,
+            total_output_tokens,
+            peak_context_tokens,
+            agents: detail_agents,
+        });
+    }
+
     // 最新順にソート
     sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
 
@@ -223,93 +330,66 @@ pub fn list_agents(
     }
 
     let session_dir = project_dir.join(session_id);
-    if !session_dir.exists() {
-        return Err(DomainError::SessionNotFound(session_id.to_string()));
-    }
-
     let subagents_dir = session_dir.join("subagents");
-    if !subagents_dir.is_dir() {
+    let main_thread_path = main_thread_log_path(base_dir, project_slug, session_id);
+
+    // session_dir も subagents/ も MainThread JSONL も存在しない場合は SessionNotFound を返す
+    if !session_dir.exists() && !main_thread_path.exists() {
         return Err(DomainError::SessionNotFound(session_id.to_string()));
     }
 
-    let agent_ids = list_agents_in_dir(&subagents_dir);
+    // subagents/ も MainThread JSONL も存在しない場合も SessionNotFound を返す
+    if session_dir.exists() && !subagents_dir.is_dir() && !main_thread_path.exists() {
+        return Err(DomainError::SessionNotFound(session_id.to_string()));
+    }
+
     let mut agents = Vec::new();
 
-    for agent_id in agent_ids {
-        let jsonl_path = subagents_dir.join(format!("{agent_id}.jsonl"));
-        let meta_path = subagents_dir.join(format!("{agent_id}.meta.json"));
+    // SubAgent 列挙（subagents/ が存在する場合のみ）
+    if subagents_dir.is_dir() {
+        let agent_ids = list_agents_in_dir(&subagents_dir);
 
-        // meta.json読み込み（存在しない場合はデフォルト値）
-        let (agent_type, description) = if meta_path.exists() {
-            match read_meta(&meta_path) {
-                Ok(meta) => {
-                    let at = if meta.agent_type.is_empty() {
-                        "unknown".to_string()
-                    } else {
-                        meta.agent_type
-                    };
-                    (at, meta.description)
+        for agent_id in agent_ids {
+            let jsonl_path = subagents_dir.join(format!("{agent_id}.jsonl"));
+            let meta_path = subagents_dir.join(format!("{agent_id}.meta.json"));
+
+            // meta.json読み込み（存在しない場合はデフォルト値）
+            let (agent_type, description) = if meta_path.exists() {
+                match read_meta(&meta_path) {
+                    Ok(meta) => {
+                        let at = if meta.agent_type.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            meta.agent_type
+                        };
+                        (at, meta.description)
+                    }
+                    Err(_) => ("unknown".to_string(), None),
                 }
-                Err(_) => ("unknown".to_string(), None),
-            }
-        } else {
-            ("unknown".to_string(), None)
-        };
+            } else {
+                ("unknown".to_string(), None)
+            };
 
-        // JSONL読み込み（パースエラー行はスキップ）
-        let entries = if jsonl_path.exists() {
-            read_log(&jsonl_path).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+            agents.push(build_agent_info(
+                &agent_id,
+                &agent_type,
+                description,
+                &jsonl_path,
+                with_detail,
+            ));
+        }
+    }
 
-        let message_count = entries
-            .iter()
-            .filter(|e| e.entry_type == "user" || e.entry_type == "assistant")
-            .count();
-
-        let tool_use_count = count_tool_uses(&entries);
-
-        let timestamps: Vec<&str> = entries
-            .iter()
-            .filter_map(|e| e.timestamp.as_deref())
-            .collect();
-
-        let first_timestamp = timestamps.first().map(|s| s.to_string());
-        let last_timestamp = timestamps.last().map(|s| s.to_string());
-
-        let (peak_ctx, total_out, cache_rate) = compute_usage_summary(&entries);
-
-        // file_path / file_bytes / line_count は軽量計算のため with_detail に関係なく常に埋める
-        let file_path_opt = Some(jsonl_path.to_string_lossy().to_string());
-        let file_bytes_opt = std::fs::metadata(&jsonl_path).ok().map(|m| m.len());
-        let line_count_opt = Some(entries.len());
-
-        // block-level statistics は重い計算のため with_detail でのみ計算する
-        let (block_stats_opt, large_blocks_opt) = if with_detail {
-            let (stats, large) = compute_agent_detail_stats(&entries);
-            (Some(stats), Some(large))
-        } else {
-            (None, None)
-        };
-
-        agents.push(AgentInfo {
-            agent_id,
-            agent_type,
-            description,
-            tool_use_count,
-            message_count,
-            first_timestamp,
-            last_timestamp,
-            peak_context_tokens: peak_ctx,
-            total_output_tokens: total_out,
-            cache_hit_rate: cache_rate,
-            file_path: file_path_opt,
-            file_bytes: file_bytes_opt,
-            line_count: line_count_opt,
-            content_block_stats: block_stats_opt,
-            top_large_blocks: large_blocks_opt,
-        });
+    // MainThread JSONL が存在すれば擬似 AgentInfo を先頭に挿入
+    if main_thread_path.exists() {
+        let main_thread_info = build_agent_info(
+            session_id,
+            "main-thread",
+            Some("Main thread (top-level session log)".to_string()),
+            &main_thread_path,
+            with_detail,
+        );
+        agents.insert(0, main_thread_info);
     }
 
     Ok(agents)
@@ -334,26 +414,21 @@ pub fn read_agent_log(
     session_id: &str,
     agent_id: &str,
 ) -> Result<(Vec<LogEntry>, AgentMeta), DomainError> {
-    validate_agent_id(agent_id)?;
-
-    let subagents_dir = base_dir
-        .join(project_slug)
-        .join(session_id)
-        .join("subagents");
-
-    let jsonl_path = subagents_dir.join(format!("{agent_id}.jsonl"));
-    if !jsonl_path.exists() {
-        return Err(DomainError::AgentNotFound(agent_id.to_string()));
-    }
-
+    let jsonl_path = agent_log_path(base_dir, project_slug, session_id, agent_id)?;
     let entries = read_log(&jsonl_path)?;
 
-    let meta_path = subagents_dir.join(format!("{agent_id}.meta.json"));
-    let meta = if meta_path.exists() {
-        std::fs::read_to_string(&meta_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    let meta = if is_subagent_path(&jsonl_path) {
+        let meta_path = jsonl_path
+            .parent()
+            .map(|p| p.join(format!("{agent_id}.meta.json")))
+            .filter(|p| p.exists());
+        match meta_path {
+            Some(p) => std::fs::read_to_string(&p)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default(),
+            None => AgentMeta::default(),
+        }
     } else {
         AgentMeta::default()
     };
@@ -390,6 +465,8 @@ pub fn read_log(path: &Path) -> Result<Vec<LogEntry>, DomainError> {
 }
 
 /// エージェントの JSONL ファイルパスを検証して返す
+/// SubAgent（`subagents/{agent_id}.jsonl`）を優先する。
+/// 不在かつ `agent_id == session_id` であればトップレベル `{session_id}.jsonl` へフォールバックする。
 pub fn agent_log_path(
     base_dir: &Path,
     project_slug: &str,
@@ -397,15 +474,26 @@ pub fn agent_log_path(
     agent_id: &str,
 ) -> Result<PathBuf, DomainError> {
     validate_agent_id(agent_id)?;
-    let path = base_dir
+
+    // SubAgent パスを優先して確認する
+    let subagent_path = base_dir
         .join(project_slug)
         .join(session_id)
         .join("subagents")
         .join(format!("{agent_id}.jsonl"));
-    if !path.exists() {
-        return Err(DomainError::AgentNotFound(agent_id.to_string()));
+    if subagent_path.exists() {
+        return Ok(subagent_path);
     }
-    Ok(path)
+
+    // agent_id が session_id と一致する場合はトップレベル JSONL へフォールバック
+    if agent_id == session_id {
+        let main_thread_path = main_thread_log_path(base_dir, project_slug, session_id);
+        if main_thread_path.exists() {
+            return Ok(main_thread_path);
+        }
+    }
+
+    Err(DomainError::AgentNotFound(agent_id.to_string()))
 }
 
 /// エージェントのログ（PathBuf, LogEntry 列, AgentMeta）を line_no 付きで読み込む
@@ -418,16 +506,18 @@ pub fn read_agent_log_with_lines(
     let path = agent_log_path(base_dir, project_slug, session_id, agent_id)?;
     let entries = read_log_with_lines(&path)?;
 
-    let subagents_dir = base_dir
-        .join(project_slug)
-        .join(session_id)
-        .join("subagents");
-    let meta_path = subagents_dir.join(format!("{agent_id}.meta.json"));
-    let meta = if meta_path.exists() {
-        std::fs::read_to_string(&meta_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    let meta = if is_subagent_path(&path) {
+        let meta_path = path
+            .parent()
+            .map(|p| p.join(format!("{agent_id}.meta.json")))
+            .filter(|p| p.exists());
+        match meta_path {
+            Some(p) => std::fs::read_to_string(&p)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default(),
+            None => AgentMeta::default(),
+        }
     } else {
         AgentMeta::default()
     };
@@ -436,6 +526,83 @@ pub fn read_agent_log_with_lines(
 }
 
 // ─── Internal helpers ─────────────────────────────────────
+
+/// MainThread の JSONL パスを返す（`{base_dir}/{project_slug}/{session_id}.jsonl`）
+fn main_thread_log_path(base_dir: &Path, project_slug: &str, session_id: &str) -> PathBuf {
+    base_dir
+        .join(project_slug)
+        .join(format!("{session_id}.jsonl"))
+}
+
+/// パスが `subagents/` ディレクトリ配下かどうかを確認する
+fn is_subagent_path(path: &Path) -> bool {
+    path.parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n == "subagents")
+        .unwrap_or(false)
+}
+
+/// JSONL ファイルから AgentInfo を構築するヘルパー。
+/// SubAgent と MainThread の両方から利用する。
+fn build_agent_info(
+    agent_id: &str,
+    agent_type: &str,
+    description: Option<String>,
+    jsonl_path: &Path,
+    with_detail: bool,
+) -> AgentInfo {
+    let entries = if jsonl_path.exists() {
+        read_log(jsonl_path).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let message_count = entries
+        .iter()
+        .filter(|e| e.entry_type == "user" || e.entry_type == "assistant")
+        .count();
+
+    let tool_use_count = count_tool_uses(&entries);
+
+    let timestamps: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e.timestamp.as_deref())
+        .collect();
+
+    let first_timestamp = timestamps.first().map(|s| s.to_string());
+    let last_timestamp = timestamps.last().map(|s| s.to_string());
+
+    let (peak_ctx, total_out, cache_rate) = compute_usage_summary(&entries);
+
+    let file_path_opt = Some(jsonl_path.to_string_lossy().to_string());
+    let file_bytes_opt = std::fs::metadata(jsonl_path).ok().map(|m| m.len());
+    let line_count_opt = Some(entries.len());
+
+    let (block_stats_opt, large_blocks_opt) = if with_detail {
+        let (stats, large) = compute_agent_detail_stats(&entries);
+        (Some(stats), Some(large))
+    } else {
+        (None, None)
+    };
+
+    AgentInfo {
+        agent_id: agent_id.to_string(),
+        agent_type: agent_type.to_string(),
+        description,
+        tool_use_count,
+        message_count,
+        first_timestamp,
+        last_timestamp,
+        peak_context_tokens: peak_ctx,
+        total_output_tokens: total_out,
+        cache_hit_rate: cache_rate,
+        file_path: file_path_opt,
+        file_bytes: file_bytes_opt,
+        line_count: line_count_opt,
+        content_block_stats: block_stats_opt,
+        top_large_blocks: large_blocks_opt,
+    }
+}
 
 /// UUID形式かどうかを確認する（{8}-{4}-{4}-{4}-{12}）
 fn is_uuid_format(s: &str) -> bool {
@@ -467,28 +634,6 @@ fn list_agents_in_dir(subagents_dir: &Path) -> Vec<String> {
         }
     }
     agent_ids
-}
-
-/// セッション内の全エージェントのタイムスタンプを収集し、最古・最新を返す
-fn collect_timestamps_for_session(subagents_dir: &Path) -> (Option<String>, Option<String>) {
-    let agent_ids = list_agents_in_dir(subagents_dir);
-    let mut all_timestamps: Vec<String> = Vec::new();
-
-    for agent_id in agent_ids {
-        let jsonl_path = subagents_dir.join(format!("{agent_id}.jsonl"));
-        if let Ok(entries) = read_log(&jsonl_path) {
-            for entry in entries {
-                if let Some(ts) = entry.timestamp {
-                    all_timestamps.push(ts);
-                }
-            }
-        }
-    }
-
-    all_timestamps.sort();
-    let earliest = all_timestamps.first().cloned();
-    let latest = all_timestamps.last().cloned();
-    (earliest, latest)
 }
 
 /// meta.json を読み込む
@@ -781,5 +926,215 @@ mod tests {
             "modified field should be skipped in JSON"
         );
         assert!(json.contains("test-session"));
+    }
+
+    // ─── MainThread テスト ─────────────────────────────────────────
+
+    /// MainThread-only 構造（セッションディレクトリも subagents/ も作らない）を構築するヘルパー
+    /// 実際の `~/.claude/projects/{slug}/{session_id}.jsonl` 単独ケースを模倣する。
+    /// 返値: (base_dir, project_slug, session_id)
+    fn setup_main_thread_only(jsonl_content: &str) -> (PathBuf, String, String) {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!(
+            "agent_inspect_mt_{:?}",
+            std::thread::current().id()
+        ));
+        let project_slug = "test-project-mt".to_string();
+        let session_id = "aabbccdd-1234-1234-1234-aabbccddeeff".to_string();
+
+        let project_dir = base.join(&project_slug);
+        std::fs::create_dir_all(&project_dir).expect("create_dir_all failed");
+
+        // セッションディレクトリは作成しない（dir-less ケースを検証するため）
+        // トップレベル {session_id}.jsonl のみ書き込む
+        let jsonl_path = project_dir.join(format!("{session_id}.jsonl"));
+        let mut f = std::fs::File::create(&jsonl_path).expect("create jsonl failed");
+        writeln!(f, "{jsonl_content}").expect("write failed");
+
+        (base, project_slug, session_id)
+    }
+
+    #[test]
+    fn test_list_agents_includes_main_thread() {
+        // subagents/ 不在状態で list_agents を呼んだとき、
+        // トップレベル JSONL が agent_type="main-thread" として結果[0] に現れること
+        let line = r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let (base, project_slug, session_id) = setup_main_thread_only(line);
+
+        let result = list_agents(&base, &project_slug, &session_id, false);
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        let agents = result.expect("list_agents should succeed");
+        assert_eq!(agents.len(), 1, "MainThread 1件のみ返るべき");
+        assert_eq!(agents[0].agent_type, "main-thread");
+        assert_eq!(agents[0].agent_id, session_id);
+    }
+
+    #[test]
+    fn test_list_agents_main_thread_stats() {
+        // JSONL に tool_use を含む entry を書き込み、stats が正しく計算されること
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!(
+            "agent_inspect_mt_stats_{:?}",
+            std::thread::current().id()
+        ));
+        let project_slug = "test-project-mt-stats".to_string();
+        let session_id = "11223344-1234-1234-1234-112233445566".to_string();
+
+        let project_dir = base.join(&project_slug);
+        std::fs::create_dir_all(&project_dir).expect("create_dir_all failed");
+        let session_dir = project_dir.join(&session_id);
+        std::fs::create_dir_all(&session_dir).expect("create session_dir failed");
+
+        let jsonl_path = project_dir.join(format!("{session_id}.jsonl"));
+        let mut f = std::fs::File::create(&jsonl_path).expect("create jsonl failed");
+        // user メッセージ
+        writeln!(f, r#"{{"type":"user","timestamp":"2026-01-01T00:00:00Z"}}"#)
+            .expect("write failed");
+        // tool_use を含む assistant メッセージ
+        writeln!(
+            f,
+            r#"{{"type":"assistant","timestamp":"2026-01-01T00:00:01Z","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"Bash","input":{{}}}}]}}}}"#
+        )
+        .expect("write failed");
+
+        let result = list_agents(&base, &project_slug, &session_id, false);
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        let agents = result.expect("list_agents should succeed");
+        assert_eq!(agents.len(), 1);
+        let agent = &agents[0];
+        assert_eq!(agent.agent_type, "main-thread");
+        assert_eq!(agent.message_count, 2, "user + assistant で 2");
+        assert_eq!(agent.tool_use_count, 1, "tool_use が 1 件");
+        assert!(agent.file_bytes.is_some());
+        assert!(agent.line_count.is_some());
+    }
+
+    #[test]
+    fn test_list_sessions_without_subagents() {
+        // subagents/ 不在でも {uuid}.jsonl が存在すればセッションとして enumerate される
+        let line = r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let (base, project_slug, session_id) = setup_main_thread_only(line);
+
+        let result = list_sessions(&base, &project_slug, false);
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        let sessions = result.expect("list_sessions should succeed");
+        assert!(
+            sessions.iter().any(|s| s.session_id == session_id),
+            "MainThread-only セッションが含まれるべき"
+        );
+        // agent_count は MainThread 1 件
+        let sess = sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .unwrap();
+        assert_eq!(sess.agent_count, 1);
+    }
+
+    #[test]
+    fn test_read_main_thread_log_via_session_id() {
+        // read_agent_log_with_lines(base, slug, session_id, session_id) で
+        // トップレベル JSONL が読め、AgentMeta::default() が返ること
+        let line = r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let (base, project_slug, session_id) = setup_main_thread_only(line);
+
+        let result = read_agent_log_with_lines(&base, &project_slug, &session_id, &session_id);
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        let (path, entries, meta) = result.expect("read_agent_log_with_lines should succeed");
+        assert!(path.exists() || !path.to_string_lossy().contains("subagents"));
+        assert_eq!(entries.len(), 1);
+        // AgentMeta::default() は agent_type が空文字
+        assert_eq!(meta.agent_type, "");
+    }
+
+    #[test]
+    fn test_agent_log_path_prefers_subagent_when_both_exist() {
+        // subagents/{uuid}.jsonl と {uuid}.jsonl 両方を用意したとき
+        // agent_log_path が subagents 側を返すこと
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!(
+            "agent_inspect_mt_priority_{:?}",
+            std::thread::current().id()
+        ));
+        let project_slug = "test-project-mt-priority".to_string();
+        let session_id = "99887766-1234-1234-1234-998877665544".to_string();
+
+        let project_dir = base.join(&project_slug);
+        let subagents_dir = project_dir.join(&session_id).join("subagents");
+        std::fs::create_dir_all(&subagents_dir).expect("create subagents_dir failed");
+
+        // subagents/{session_id}.jsonl を作成
+        let subagent_path = subagents_dir.join(format!("{session_id}.jsonl"));
+        let mut f = std::fs::File::create(&subagent_path).expect("create subagent jsonl failed");
+        writeln!(f, r#"{{"type":"user"}}"#).expect("write failed");
+
+        // トップレベル {session_id}.jsonl も作成
+        let toplevel_path = project_dir.join(format!("{session_id}.jsonl"));
+        let mut f2 = std::fs::File::create(&toplevel_path).expect("create toplevel jsonl failed");
+        writeln!(f2, r#"{{"type":"assistant"}}"#).expect("write failed");
+
+        let result = agent_log_path(&base, &project_slug, &session_id, &session_id);
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        let path = result.expect("agent_log_path should succeed");
+        assert!(
+            path.to_string_lossy().contains("subagents"),
+            "subagents 側が優先されるべき: {path:?}"
+        );
+    }
+
+    #[test]
+    fn test_list_agents_no_session_dir_only_jsonl() {
+        // セッションディレクトリが一切存在せず、{uuid}.jsonl のみ存在する場合でも
+        // list_agents が成功し agent_type="main-thread" を返すこと
+        let line = r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let (base, project_slug, session_id) = setup_main_thread_only(line);
+
+        // session_dir が存在しないことを確認
+        let session_dir = base.join(&project_slug).join(&session_id);
+        assert!(
+            !session_dir.exists(),
+            "setup_main_thread_only はセッションディレクトリを作らない前提"
+        );
+
+        let result = list_agents(&base, &project_slug, &session_id, false);
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        let agents = result.expect("list_agents should succeed even without session_dir");
+        assert_eq!(agents.len(), 1, "MainThread 1件のみ返るべき");
+        assert_eq!(agents[0].agent_type, "main-thread");
+        assert_eq!(agents[0].agent_id, session_id);
+    }
+
+    #[test]
+    fn test_list_sessions_no_session_dir_only_jsonl() {
+        // セッションディレクトリが一切存在せず、{uuid}.jsonl のみ存在する場合でも
+        // list_sessions がそのセッションを enumerate すること
+        let line = r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let (base, project_slug, session_id) = setup_main_thread_only(line);
+
+        let result = list_sessions(&base, &project_slug, false);
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        let sessions = result.expect("list_sessions should succeed");
+        assert!(
+            sessions.iter().any(|s| s.session_id == session_id),
+            "dir-less セッションが含まれるべき"
+        );
+        let sess = sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .unwrap();
+        assert_eq!(sess.agent_count, 1, "agent_count は MainThread 1 件");
     }
 }
