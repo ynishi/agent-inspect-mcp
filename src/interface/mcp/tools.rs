@@ -243,7 +243,13 @@ impl InspectServer {
                 let (entries, meta) =
                     log_reader::read_agent_log(&base_dir, &slug, &session_id, &agent_id)
                         .map_err(InspectServer::to_mcp_error)?;
-                let result = analysis::analyze_agent(&entries, &meta);
+                let mut result = analysis::analyze_agent(&entries, &meta);
+
+                // MainThread JSONL には agentId フィールドがないため agent_id が空になる。
+                // req.agent_id（= session_uuid）で補完する。
+                if result.agent_id.is_empty() {
+                    result.agent_id = agent_id.clone();
+                }
 
                 if is_json {
                     let json = serde_json::to_string_pretty(&result).map_err(|e| {

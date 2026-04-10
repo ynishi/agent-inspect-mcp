@@ -430,7 +430,10 @@ pub fn read_agent_log(
             None => AgentMeta::default(),
         }
     } else {
-        AgentMeta::default()
+        AgentMeta {
+            agent_type: "main-thread".to_string(),
+            description: Some("Main thread (top-level session log)".to_string()),
+        }
     };
 
     Ok((entries, meta))
@@ -519,7 +522,10 @@ pub fn read_agent_log_with_lines(
             None => AgentMeta::default(),
         }
     } else {
-        AgentMeta::default()
+        AgentMeta {
+            agent_type: "main-thread".to_string(),
+            description: Some("Main thread (top-level session log)".to_string()),
+        }
     };
 
     Ok((path, entries, meta))
@@ -1037,9 +1043,9 @@ mod tests {
     }
 
     #[test]
-    fn test_read_main_thread_log_via_session_id() {
+    fn test_read_agent_log_main_thread_meta() {
         // read_agent_log_with_lines(base, slug, session_id, session_id) で
-        // トップレベル JSONL が読め、AgentMeta::default() が返ること
+        // トップレベル JSONL が読め、meta.agent_type が "main-thread" であること（Fix-1 検証）
         let line = r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z"}"#;
         let (base, project_slug, session_id) = setup_main_thread_only(line);
 
@@ -1048,10 +1054,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
 
         let (path, entries, meta) = result.expect("read_agent_log_with_lines should succeed");
-        assert!(path.exists() || !path.to_string_lossy().contains("subagents"));
+        assert!(!path.to_string_lossy().contains("subagents"));
         assert_eq!(entries.len(), 1);
-        // AgentMeta::default() は agent_type が空文字
-        assert_eq!(meta.agent_type, "");
+        // MainThread パスでは agent_type="main-thread" が合成される
+        assert_eq!(meta.agent_type, "main-thread");
+        assert!(
+            meta.description.is_some(),
+            "MainThread meta に description が設定されるべき"
+        );
+    }
+
+    #[test]
+    fn test_read_agent_log_main_thread_meta_non_lines() {
+        // read_agent_log（_with_lines でない版）でも meta.agent_type が "main-thread" であること
+        let line = r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let (base, project_slug, session_id) = setup_main_thread_only(line);
+
+        let result = read_agent_log(&base, &project_slug, &session_id, &session_id);
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        let (entries, meta) = result.expect("read_agent_log should succeed");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(meta.agent_type, "main-thread");
     }
 
     #[test]
