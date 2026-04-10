@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
+use serde::Serialize;
+
 use crate::domain::log_entry::{AgentMeta, ContentBlock, LogEntry, MessageContent, Usage};
 
+#[derive(Serialize)]
 pub struct AgentAnalysis {
     pub agent_id: String,
     pub agent_type: String,
@@ -14,6 +17,7 @@ pub struct AgentAnalysis {
     pub timeline: Vec<TimelineEntry>,
 }
 
+#[derive(Serialize)]
 pub struct ContextStats {
     /// 最大コンテキスト量（input_tokens + cache_creation + cache_read）
     pub peak_context_tokens: u64,
@@ -23,17 +27,20 @@ pub struct ContextStats {
     pub cache_hit_rate: f64,
 }
 
+#[derive(Serialize)]
 pub struct ToolSummary {
     pub tool_name: String,
     pub call_count: usize,
 }
 
+#[derive(Serialize)]
 pub struct Duplicate {
     pub tool_name: String,
     pub key: String,
     pub count: usize,
 }
 
+#[derive(Serialize)]
 pub struct TimelineEntry {
     pub timestamp: String,
     pub event_type: String,

@@ -84,7 +84,6 @@ pub enum ContentBlock {
 
 impl ContentBlock {
     /// JSON表現としてのバイト数を返す（serde_json::to_vec による計算）
-    #[allow(dead_code)]
     pub fn block_bytes(&self) -> usize {
         serde_json::to_vec(self).map(|v| v.len()).unwrap_or(0)
     }
@@ -94,7 +93,6 @@ impl ContentBlock {
     /// - ToolUse → "tool_use:<name>"
     /// - ToolResult → "tool_result"
     /// - Thinking → "thinking"
-    #[allow(dead_code)]
     pub fn kind_label(&self) -> String {
         match self {
             ContentBlock::Text { .. } => "text".to_string(),

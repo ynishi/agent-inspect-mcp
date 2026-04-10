@@ -1,6 +1,3 @@
-// ST3 が消費側となるため、ST3 実装前は dead_code 警告を抑制する
-#![allow(dead_code)]
-
 use crate::domain::log_entry::{ContentBlock, LogEntry, MessageContent};
 
 /// インデックスの1行エントリ
