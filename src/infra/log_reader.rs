@@ -47,6 +47,18 @@ pub struct AgentInfo {
     pub top_large_blocks: Option<Vec<LargeBlock>>,
 }
 
+/// プロジェクト情報
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ProjectInfo {
+    pub project_slug: String,
+    pub session_count: usize,
+    pub latest_activity: Option<String>,
+    #[serde(skip)]
+    pub latest_mtime: Option<SystemTime>,
+    /// 最新セッションの直近ユーザーメッセージ（プレビュー用）
+    pub recent_messages: Vec<String>,
+}
+
 /// ~/.claude/projects ディレクトリのパスを返す
 pub fn claude_projects_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".claude").join("projects"))
@@ -101,6 +113,191 @@ pub fn current_session_id(base_dir: &Path, project_slug: &str) -> Result<String,
 
     best.map(|(id, _)| id)
         .ok_or_else(|| DomainError::SessionNotFound("no sessions found".to_string()))
+}
+
+/// プロジェクト一覧を取得する
+/// `~/.claude/projects/` 直下のディレクトリを列挙し、セッション数・最新アクティビティ・直近メッセージを返す。
+pub fn list_projects(
+    base_dir: &Path,
+    sort_by: &str,
+    limit: usize,
+    preview_lines: usize,
+) -> Result<Vec<ProjectInfo>, DomainError> {
+    if !base_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut projects = Vec::new();
+
+    for entry in std::fs::read_dir(base_dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let slug = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if slug.is_empty() {
+            continue;
+        }
+
+        // セッション数: UUID形式の .jsonl ファイルまたは UUID ディレクトリを数える
+        let mut session_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut latest_mtime: Option<SystemTime> = None;
+        let mut latest_jsonl: Option<PathBuf> = None;
+
+        for child in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+            let child_path = child.path();
+            let name = child_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+
+            if child_path.is_dir() && is_uuid_format(&name) {
+                session_ids.insert(name);
+            } else if child_path.is_file()
+                && child_path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            {
+                if let Some(stem) = child_path.file_stem().and_then(|s| s.to_str()) {
+                    if is_uuid_format(stem) {
+                        session_ids.insert(stem.to_string());
+
+                        // mtime 追跡
+                        if let Ok(meta) = child.metadata() {
+                            if let Ok(mt) = meta.modified() {
+                                let is_newer = latest_mtime.map_or(true, |prev| mt > prev);
+                                if is_newer {
+                                    latest_mtime = Some(mt);
+                                    latest_jsonl = Some(child_path.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if session_ids.is_empty() {
+            continue;
+        }
+
+        // 最新 mtime がディレクトリ側にしかない場合も考慮
+        // ディレクトリの mtime は内部ファイル更新で変わらないため、
+        // 最新の JSONL の mtime をディレクトリ配下からも探す
+        if latest_mtime.is_none() {
+            // UUID ディレクトリ内の .jsonl ファイルから探す
+            for sid in &session_ids {
+                let session_dir = path.join(sid);
+                let main_jsonl = path.join(format!("{sid}.jsonl"));
+                for candidate in [main_jsonl, session_dir] {
+                    if candidate.is_file() {
+                        if let Ok(meta) = candidate.metadata() {
+                            if let Ok(mt) = meta.modified() {
+                                let is_newer = latest_mtime.map_or(true, |prev| mt > prev);
+                                if is_newer {
+                                    latest_mtime = Some(mt);
+                                    if candidate.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                                        latest_jsonl = Some(candidate.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // latest_activity: mtime を ISO8601 に変換
+        let latest_activity = latest_mtime.map(|mt| {
+            let datetime: chrono::DateTime<chrono::Utc> = mt.into();
+            datetime.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+        });
+
+        // 直近のユーザーメッセージをプレビュー用に抽出
+        let recent_messages = if preview_lines > 0 {
+            latest_jsonl
+                .as_ref()
+                .map(|p| extract_recent_user_messages(p, preview_lines))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        projects.push(ProjectInfo {
+            project_slug: slug,
+            session_count: session_ids.len(),
+            latest_activity: latest_activity,
+            latest_mtime,
+            recent_messages,
+        });
+    }
+
+    // ソート
+    match sort_by {
+        "name" => projects.sort_by(|a, b| a.project_slug.cmp(&b.project_slug)),
+        _ => projects.sort_by(|a, b| b.latest_mtime.cmp(&a.latest_mtime)), // "recent" (default)
+    }
+
+    projects.truncate(limit);
+
+    Ok(projects)
+}
+
+/// JSONL ファイルの末尾から直近の user メッセージテキストを最大 n 件抽出する（軽量）
+fn extract_recent_user_messages(path: &Path, n: usize) -> Vec<String> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut user_texts: Vec<String> = Vec::new();
+
+    for line in reader.lines().flatten() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<LogEntry>(&line) else {
+            continue;
+        };
+        if entry.entry_type != "user" {
+            continue;
+        }
+        let Some(msg) = entry.message else {
+            continue;
+        };
+        let Some(content) = msg.content else {
+            continue;
+        };
+        let text = match content {
+            crate::domain::log_entry::MessageContent::Text(s) => s,
+            crate::domain::log_entry::MessageContent::Blocks(blocks) => {
+                blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        crate::domain::log_entry::ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+        };
+        let trimmed = text.trim().to_string();
+        if !trimmed.is_empty() {
+            // 長すぎるメッセージは切り詰める
+            let truncated = if trimmed.chars().count() > 120 {
+                format!("{}…", trimmed.chars().take(120).collect::<String>())
+            } else {
+                trimmed
+            };
+            user_texts.push(truncated);
+        }
+    }
+
+    // 末尾 n 件を返す
+    let skip = user_texts.len().saturating_sub(n);
+    user_texts.into_iter().skip(skip).collect()
 }
 
 /// セッション一覧を取得する

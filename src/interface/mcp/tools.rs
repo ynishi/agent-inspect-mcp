@@ -9,6 +9,18 @@ use crate::infra::log_reader;
 // ─── Request types ────────────────────────────────────────
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct ListProjectsRequest {
+    /// Sort order: "recent" (default, by latest activity) | "name" (alphabetical)
+    sort: Option<String>,
+    /// Maximum number of projects to return (default: 50)
+    limit: Option<usize>,
+    /// Number of recent user messages to preview per project (default: 2, max: 5)
+    preview_lines: Option<usize>,
+    /// Output format: "text" (default) | "json"
+    format: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct ListSessionsRequest {
     /// Project slug (e.g. "-Users-foo-projects-myproject"). Defaults to derived from CWD.
     project_slug: Option<String>,
@@ -78,6 +90,68 @@ struct InspectAgentFetchRequest {
 
 #[tool_router(vis = "pub(super)")]
 impl InspectServer {
+    #[tool(
+        name = "list_projects",
+        description = "List all projects that have Claude Code session logs. Returns project_slug, session_count, latest_activity timestamp, and recent user messages as preview.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn list_projects(
+        &self,
+        Parameters(req): Parameters<ListProjectsRequest>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let base_dir = log_reader::claude_projects_dir().ok_or_else(|| {
+            rmcp::ErrorData::internal_error("could not determine home directory", None)
+        })?;
+
+        let sort = req.sort.as_deref().unwrap_or("recent");
+        let limit = req.limit.unwrap_or(50);
+        let preview_lines = req.preview_lines.unwrap_or(2).min(5);
+        let is_json = req.format.as_deref() == Some("json");
+
+        let projects = log_reader::list_projects(&base_dir, sort, limit, preview_lines)
+            .map_err(InspectServer::to_mcp_error)?;
+
+        if is_json {
+            let json = serde_json::to_string_pretty(&projects)
+                .map_err(|e| rmcp::ErrorData::internal_error(format!("serialize: {e}"), None))?;
+            return Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+                json,
+            )]));
+        }
+
+        if projects.is_empty() {
+            return Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+                "No projects found.".to_string(),
+            )]));
+        }
+
+        let mut output = format!("## Projects ({} found)\n\n", projects.len());
+        for (i, p) in projects.iter().enumerate() {
+            let activity = p.latest_activity.as_deref().unwrap_or("unknown");
+            output.push_str(&format!(
+                "{}. **{}**\n   sessions: {} | last active: {}\n",
+                i + 1,
+                p.project_slug,
+                p.session_count,
+                activity,
+            ));
+            for msg in &p.recent_messages {
+                output.push_str(&format!("   > {msg}\n"));
+            }
+            if !p.recent_messages.is_empty() {
+                output.push('\n');
+            }
+        }
+
+        Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+            output,
+        )]))
+    }
+
     #[tool(
         name = "list_sessions",
         description = "List all subagent sessions for a project. Returns session_id, agent_count, and timestamps. project_slug defaults to the current working directory.",
